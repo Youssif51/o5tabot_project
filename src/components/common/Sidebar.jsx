@@ -1,10 +1,52 @@
-import React, { useContext, useState } from 'react';
+import React, { useContext, useState, useMemo } from 'react';
 import { AppContext } from '../../context/AppContext';
 
 export default function Sidebar() {
     const { state, currentView, setCurrentView, triggerSectionRefresh, authLogout, t, theme } = useContext(AppContext);
     const [showUserDropdown, setShowUserDropdown] = useState(false);
-    
+
+    const { pendingShopifyCount, pendingDepositCount, pendingRefundCount } = useMemo(() => {
+        if (!state.currentUser) {
+            return { pendingShopifyCount: 0, pendingDepositCount: 0, pendingRefundCount: 0 };
+        }
+        const isOrderReviewed = (o) => {
+            if (!o) return false;
+            if (o.is_reviewed || o.isReviewed) return true;
+            if (o.address) {
+                if (typeof o.address === 'object') return !!(o.address.isReviewed || o.address.is_reviewed || o.address.bostaDeliveryId || o.address.trackingNumber || o.address.bostaTrackingNumber);
+                if (typeof o.address === 'string') {
+                    try {
+                        const p = JSON.parse(o.address);
+                        return !!(p?.isReviewed || p?.is_reviewed || p?.bostaDeliveryId || p?.trackingNumber || p?.bostaTrackingNumber);
+                    } catch(e) {}
+                }
+            }
+            return false;
+        };
+
+        const orders = state.orders || [];
+        const deletedWithDep = state.deletedOrdersWithDeposits || [];
+        const allOrdersForSidebar = [...orders, ...deletedWithDep];
+        const uid = state.currentUser.id;
+
+        const shopifyCnt = orders.filter(o =>
+            o.status === 'Pending' && o.source === 'shopify' && !isOrderReviewed(o)
+        ).length;
+        const depositCnt = allOrdersForSidebar.filter(o =>
+            o.depositReceiverId === uid &&
+            o.depositStatus === 'pending' &&
+            (parseFloat(o.deposit) || 0) > 0
+        ).length;
+        const refundCnt = allOrdersForSidebar.filter(o =>
+            o.depositReceiverId === uid &&
+            o.status === 'Cancelled' &&
+            (parseFloat(o.deposit) || 0) > 0 &&
+            o.depositRefundStatus === 'awaiting_return'
+        ).length;
+
+        return { pendingShopifyCount: shopifyCnt, pendingDepositCount: depositCnt, pendingRefundCount: refundCnt };
+    }, [state.orders, state.deletedOrdersWithDeposits, state.currentUser?.id]);
+
     if (!state.currentUser) return null;
 
     const checkPermission = (item) => {
@@ -18,43 +60,6 @@ export default function Sidebar() {
         }
         return userPerms.includes(item.perm);
     };
-
-    const isOrderReviewed = (o) => {
-        if (!o) return false;
-        if (o.is_reviewed || o.isReviewed) return true;
-        if (o.address) {
-            if (typeof o.address === 'object') return !!(o.address.isReviewed || o.address.is_reviewed || o.address.bostaDeliveryId || o.address.trackingNumber || o.address.bostaTrackingNumber);
-            if (typeof o.address === 'string') {
-                try {
-                    const p = JSON.parse(o.address);
-                    return !!(p?.isReviewed || p?.is_reviewed || p?.bostaDeliveryId || p?.trackingNumber || p?.bostaTrackingNumber);
-                } catch(e) {}
-            }
-        }
-        return false;
-    };
-
-    const allOrdersForSidebar = [
-        ...(state.orders || []),
-        ...(state.deletedOrdersWithDeposits || [])
-    ];
-
-    const pendingShopifyCount = (state.orders || []).filter(o => 
-        o.status === 'Pending' && o.source === 'shopify' && !isOrderReviewed(o)
-    ).length;
-    const pendingDepositCount = (allOrdersForSidebar || []).filter(o => 
-        o.depositReceiverId === state.currentUser?.id && 
-        o.depositStatus === 'pending' &&
-        (parseFloat(o.deposit) || 0) > 0
-    ).length;
-
-    // Cancelled orders where this admin still needs to confirm deposit return
-    const pendingRefundCount = (allOrdersForSidebar || []).filter(o =>
-        o.depositReceiverId === state.currentUser?.id &&
-        o.status === 'Cancelled' &&
-        (parseFloat(o.deposit) || 0) > 0 &&
-        o.depositRefundStatus === 'awaiting_return'
-    ).length;
 
     const totalDepositAlerts = pendingDepositCount;
 

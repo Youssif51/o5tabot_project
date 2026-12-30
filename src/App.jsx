@@ -1,4 +1,4 @@
-import React, { useContext, useState } from 'react';
+import React, { useContext, useState, useMemo, lazy, Suspense } from 'react';
 import { Routes, Route, Navigate } from 'react-router-dom';
 import { AppContext } from './context/AppContext';
 
@@ -16,21 +16,20 @@ import ChartsSection from './components/dashboard/ChartsSection';
 import TopSelling from './components/dashboard/TopSelling';
 import LowQuantity from './components/dashboard/LowQuantity';
 
-// Module components
-import InventoryList from './components/inventory/InventoryList';
-import OrdersList from './components/orders/OrdersList';
-import ShopifyPendingList from './components/orders/ShopifyPendingList';
-import SuppliersList from './components/suppliers/SuppliersList';
-import CustomersList from './components/customers/CustomersList';
-import ReportsView from './components/reports/ReportsView';
-import StoreSettings from './components/store/StoreSettings';
-import MarketingView from './components/marketing/MarketingView';
-import SupabaseTodos from './components/supabase/SupabaseTodos';
-import DepositConfirmList from './components/orders/DepositConfirmList';
+// Lazy-loaded Module components (Code Splitting for fast initial load)
+const InventoryList = lazy(() => import('./components/inventory/InventoryList'));
+const OrdersList = lazy(() => import('./components/orders/OrdersList'));
+const ShopifyPendingList = lazy(() => import('./components/orders/ShopifyPendingList'));
+const SuppliersList = lazy(() => import('./components/suppliers/SuppliersList'));
+const CustomersList = lazy(() => import('./components/customers/CustomersList'));
+const ReportsView = lazy(() => import('./components/reports/ReportsView'));
+const StoreSettings = lazy(() => import('./components/store/StoreSettings'));
+const MarketingView = lazy(() => import('./components/marketing/MarketingView'));
+const DepositConfirmList = lazy(() => import('./components/orders/DepositConfirmList'));
 
-// Modal Forms
-import AddProductModal from './components/inventory/AddProductModal';
-import RecordOrderModal from './components/orders/RecordOrderModal';
+// Lazy-loaded Modal Forms
+const AddProductModal = lazy(() => import('./components/inventory/AddProductModal'));
+const RecordOrderModal = lazy(() => import('./components/orders/RecordOrderModal'));
 
 // Global styles
 import './assets/style.css';
@@ -98,7 +97,7 @@ export default function App() {
     const [editProductId, setEditProductId] = useState(null);
     const [isAddOrderOpen, setIsAddOrderOpen] = useState(false);
     const [editOrderId, setEditOrderId] = useState(null);
-    const [dashTimeFilter, setDashTimeFilter] = useState({ type: 'preset', preset: 'all' });
+    const [dashTimeFilter, setDashTimeFilter] = useState({ type: 'preset', preset: 'month' });
 
     // Barcode scanner simulation state
     const [isScannerOpen, setIsScannerOpen] = useState(false);
@@ -157,18 +156,21 @@ export default function App() {
 
     const [isScanning, setIsScanning] = useState(false);
 
-    // Gather all active barcodes for scanner dropdown
-    const availableBarcodes = [];
-    (state.products || []).forEach(p => {
-        (p?.variants || []).forEach(v => {
-            if (v && v.barcode) {
-                availableBarcodes.push({
-                    barcode: v.barcode,
-                    label: `${p.name || ''} - ${v.name || ''} (Barcode: ${v.barcode})`
-                });
-            }
+    // Gather all active barcodes for scanner dropdown (memoized)
+    const availableBarcodes = useMemo(() => {
+        const list = [];
+        (state.products || []).forEach(p => {
+            (p?.variants || []).forEach(v => {
+                if (v && v.barcode) {
+                    list.push({
+                        barcode: v.barcode,
+                        label: `${p.name || ''} - ${v.name || ''} (Barcode: ${v.barcode})`
+                    });
+                }
+            });
         });
-    });
+        return list;
+    }, [state.products]);
 
     const handleOpenScanner = (source, callback) => {
         setScannerSource(source);
@@ -205,7 +207,7 @@ export default function App() {
     if (!state.currentUser) {
         return (
             <>
-            <div className="auth-wrapper">
+            <div className="auth-wrapper" dir="ltr">
                 <div className="auth-background-glow"></div>
                 <div className="auth-background-ambient"></div>
                 
@@ -379,6 +381,11 @@ export default function App() {
                 />
 
                 {/* Main Views Router */}
+                <Suspense fallback={
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', minHeight: '40vh', color: 'var(--gold-primary)', fontSize: '14px', fontWeight: 600 }}>
+                        جاري تحميل القسم...
+                    </div>
+                }>
                 <Routes>
                     <Route path="/dashboard" element={
                         (state.currentUser?.role === 'SuperAdmin' || (state.currentUser?.permissions || []).includes('view_dashboard')) ? (
@@ -482,21 +489,28 @@ export default function App() {
 
                     <Route path="*" element={<Navigate to={getFirstAllowedRoute(state.currentUser)} replace />} />
                 </Routes>
+                </Suspense>
             </main>
 
             {/* Global Modals overlay registry */}
-            <AddProductModal 
-                isOpen={isAddProductOpen}
-                onClose={() => setIsAddProductOpen(false)}
-                editProductId={editProductId}
-                onOpenScanner={handleOpenScanner}
-            />
+            <Suspense fallback={null}>
+                {isAddProductOpen && (
+                    <AddProductModal 
+                        isOpen={isAddProductOpen}
+                        onClose={() => setIsAddProductOpen(false)}
+                        editProductId={editProductId}
+                        onOpenScanner={handleOpenScanner}
+                    />
+                )}
 
-            <RecordOrderModal 
-                isOpen={isAddOrderOpen}
-                onClose={() => { setIsAddOrderOpen(false); setEditOrderId(null); }}
-                editOrderId={editOrderId}
-            />
+                {isAddOrderOpen && (
+                    <RecordOrderModal 
+                        isOpen={isAddOrderOpen}
+                        onClose={() => { setIsAddOrderOpen(false); setEditOrderId(null); }}
+                        editOrderId={editOrderId}
+                    />
+                )}
+            </Suspense>
 
             {/* Scanner simulation Modal */}
             <Modal 

@@ -1,4 +1,4 @@
-import React, { useContext, useState, useEffect, useRef } from 'react';
+import React, { useContext, useState, useEffect, useRef, useMemo } from 'react';
 import { AppContext } from '../../context/AppContext';
 import { useNavigate } from 'react-router-dom';
 import { formatProductDisplayName } from '../../utils/productUtils';
@@ -25,88 +25,90 @@ export default function Topbar({ globalSearch, setGlobalSearch, toggleSidebar })
         return () => document.removeEventListener('mousedown', handleClickOutside);
     }, []);
 
-    if (!state.currentUser) return null;
+    const { notificationsList, pendingShopifyOrders } = useMemo(() => {
+        if (!state.currentUser) return { notificationsList: [], pendingShopifyOrders: [] };
 
-    const isOrderReviewed = (o) => {
-        if (!o) return false;
-        if (o.is_reviewed || o.isReviewed) return true;
-        if (o.address) {
-            if (typeof o.address === 'object') return !!(o.address.isReviewed || o.address.is_reviewed || o.address.bostaDeliveryId || o.address.trackingNumber || o.address.bostaTrackingNumber);
-            if (typeof o.address === 'string') {
-                try {
-                    const p = JSON.parse(o.address);
-                    return !!(p?.isReviewed || p?.is_reviewed || p?.bostaDeliveryId || p?.trackingNumber || p?.bostaTrackingNumber);
-                } catch(e) {}
+        const isOrderReviewed = (o) => {
+            if (!o) return false;
+            if (o.is_reviewed || o.isReviewed) return true;
+            if (o.address) {
+                if (typeof o.address === 'object') return !!(o.address.isReviewed || o.address.is_reviewed || o.address.bostaDeliveryId || o.address.trackingNumber || o.address.bostaTrackingNumber);
+                if (typeof o.address === 'string') {
+                    try {
+                        const p = JSON.parse(o.address);
+                        return !!(p?.isReviewed || p?.is_reviewed || p?.bostaDeliveryId || p?.trackingNumber || p?.bostaTrackingNumber);
+                    } catch(e) {}
+                }
             }
-        }
-        return false;
-    };
+            return false;
+        };
 
-    // 1. Compute pending Shopify orders
-    const pendingShopifyOrders = (state.orders || []).filter(o => 
-        o.status === 'Pending' && o.source === 'shopify' && !isOrderReviewed(o)
-    );
+        const orders = state.orders || [];
+        const pendingShopifyOrders = orders.filter(o =>
+            o.status === 'Pending' && o.source === 'shopify' && !isOrderReviewed(o)
+        );
 
-    // 2. Compute low stock items
-    const lowStockItems = [];
-    (state.products || []).forEach(p => {
-        (p.variants || []).forEach(v => {
-            const limit = v.reorderLimit || 5;
-            const stockQty = v.stock?.Sulur || 0;
-            if (stockQty <= limit) {
-                lowStockItems.push({
-                    productId: p.id,
-                    sku: v.sku,
-                    name: formatProductDisplayName(p.name, v.name),
-                    stock: stockQty
-                });
-            }
+        const lowStockItems = [];
+        (state.products || []).forEach(p => {
+            (p.variants || []).forEach(v => {
+                const limit = v.reorderLimit || 5;
+                const stockQty = v.stock?.Sulur || 0;
+                if (stockQty <= limit) {
+                    lowStockItems.push({
+                        productId: p.id,
+                        sku: v.sku,
+                        name: formatProductDisplayName(p.name, v.name),
+                        stock: stockQty
+                    });
+                }
+            });
         });
-    });
 
-    // 3. Pending confirmed deposits that belong to me
-    const pendingMyDeposits = (state.orders || []).filter(o => 
-        o.depositReceiverId === state.currentUser?.id && 
-        o.depositStatus === 'pending' &&
-        (parseFloat(o.deposit) || 0) > 0
-    );
+        const pendingMyDeposits = orders.filter(o =>
+            o.depositReceiverId === state.currentUser?.id &&
+            o.depositStatus === 'pending' &&
+            (parseFloat(o.deposit) || 0) > 0
+        );
 
-    // 4. Combine notifications
-    const notificationsList = [
-        ...pendingMyDeposits.map(o => ({
-            id: `deposit-${o.id}`,
-            type: 'deposit',
-            title: language === 'en' ? 'Pending Deposit' : 'عربون معلق بانتظار التأكيد',
-            text: language === 'en'
-                ? `Confirm receipt of ${o.deposit} EGP for order #${o.id} (${o.client})`
-                : `تأكيد استلام عربون بقيمة ${o.deposit} ج.م للطلب #${o.id} للعميل ${o.client}`,
-            targetView: 'depositConfirm',
-            orderId: o.id
-        })),
-        ...pendingShopifyOrders.map(o => {
-            const val = parseFloat(o.totalValue || o.total_value) || 0;
-            return {
-                id: `shopify-${o.id}`,
-                type: 'shopify',
-                title: language === 'en' ? 'New Shopify Order' : 'طلب شوبيفاي معلق جديد',
-                text: language === 'en' 
-                    ? `Order ${o.id} for ${o.client || 'Customer'} (${val.toLocaleString('en-US', {maximumFractionDigits: 2})} EGP)`
-                    : `طلب جديد بقيمة ${val.toLocaleString('en-US', {maximumFractionDigits: 2})} ج.م للعميل ${o.client || 'عميل'}`,
-                targetView: 'shopifyPending',
+        const list = [
+            ...pendingMyDeposits.map(o => ({
+                id: `deposit-${o.id}`,
+                type: 'deposit',
+                title: language === 'en' ? 'Pending Deposit' : 'عربون معلق بانتظار التأكيد',
+                text: language === 'en'
+                    ? `Confirm receipt of ${o.deposit} EGP for order #${o.id} (${o.client})`
+                    : `تأكيد استلام عربون بقيمة ${o.deposit} ج.م للطلب #${o.id} للعميل ${o.client}`,
+                targetView: 'depositConfirm',
                 orderId: o.id
-            };
-        }),
-        ...lowStockItems.map(item => ({
-            id: `stock-${item.sku}`,
-            type: 'lowstock',
-            title: language === 'en' ? 'Low Stock Warning' : 'تنبيه نقص مخزون',
-            text: language === 'en'
-                ? `Item "${item.name}" has only ${item.stock} left.`
-                : `الصنف "${item.name}" متبقي منه ${item.stock} قطعة فقط.`,
-            targetView: 'inventory',
-            sku: item.sku
-        }))
-    ];
+            })),
+            ...pendingShopifyOrders.map(o => {
+                const val = parseFloat(o.totalValue || o.total_value) || 0;
+                return {
+                    id: `shopify-${o.id}`,
+                    type: 'shopify',
+                    title: language === 'en' ? 'New Shopify Order' : 'طلب شوبيفاي معلق جديد',
+                    text: language === 'en'
+                        ? `Order ${o.id} for ${o.client || 'Customer'} (${val.toLocaleString('en-US', {maximumFractionDigits: 2})} EGP)`
+                        : `طلب جديد بقيمة ${val.toLocaleString('en-US', {maximumFractionDigits: 2})} ج.م للعميل ${o.client || 'عميل'}`,
+                    targetView: 'shopifyPending',
+                    orderId: o.id
+                };
+            }),
+            ...lowStockItems.map(item => ({
+                id: `stock-${item.sku}`,
+                type: 'lowstock',
+                title: language === 'en' ? 'Low Stock Warning' : 'تنبيه نقص مخزون',
+                text: language === 'en'
+                    ? `Item "${item.name}" has only ${item.stock} left.`
+                    : `الصنف "${item.name}" متبقي منه ${item.stock} قطعة فقط.`,
+                targetView: 'inventory',
+                sku: item.sku
+            }))
+        ];
+        return { notificationsList: list, pendingShopifyOrders };
+    }, [state.orders, state.products, state.currentUser?.id, language]);
+
+    if (!state.currentUser) return null;
 
     const notificationCount = notificationsList.length;
 

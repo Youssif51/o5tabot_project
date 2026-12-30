@@ -171,13 +171,7 @@ export default function InitialStockSetupModal({ isOpen, onClose }) {
             return { ...p, variants: updatedVariants };
           });
 
-          const newState = { ...prev, products: updatedProducts };
-          try {
-            localStorage.setItem("octabot_state", JSON.stringify(newState));
-          } catch (e) {
-            console.error("Failed to save to localStorage:", e);
-          }
-          return newState;
+          return { ...prev, products: updatedProducts };
         });
       }
 
