@@ -21,6 +21,83 @@ function normalizePhone(phoneStr: string | null | undefined): string {
   return cleaned;
 }
 
+// Fetch helper function with exponential backoff retry for transient failures (e.g. 5xx or 429 status codes)
+async function fetchWithRetry(url: string, options: any, retries = 3, delay = 1000): Promise<Response> {
+  for (let i = 0; i < retries; i++) {
+    try {
+      const res = await fetch(url, options);
+      if (res.status >= 500 || res.status === 429) {
+        console.warn(`Bosta API returned status ${res.status}. Retrying ${i + 1}/${retries} after ${delay * Math.pow(2, i)}ms...`);
+        await new Promise(r => setTimeout(r, delay * Math.pow(2, i)));
+        continue;
+      }
+      return res;
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      console.error(`Bosta API request error: ${errMsg}. Retrying ${i + 1}/${retries} after ${delay * Math.pow(2, i)}ms...`);
+      if (i === retries - 1) throw err;
+      await new Promise(r => setTimeout(r, delay * Math.pow(2, i)));
+    }
+  }
+  return fetch(url, options);
+}
+
+// In-memory cache for merchant default pickup location (saves ~400-600ms Bosta HTTP roundtrip per order)
+let cachedPickupAddress: Record<string, any> | null = null;
+let cachedPickupExpiry = 0;
+const PICKUP_CACHE_TTL_MS = 15 * 60 * 1000;
+
+async function getBostaPickupAddress(bostaApiKey: string): Promise<{ pickupAddress: Record<string, any> | null; status?: number; error?: string }> {
+  const now = Date.now();
+  if (cachedPickupAddress && now < cachedPickupExpiry) {
+    return { pickupAddress: cachedPickupAddress };
+  }
+
+  console.log("Fetching pickup locations from Bosta (cache miss)...");
+  const pickupRes = await fetchWithRetry('https://api.bosta.co/api/v2/pickup-locations', {
+    headers: { 'Authorization': bostaApiKey }
+  });
+
+  if (!pickupRes.ok) {
+    const errText = await pickupRes.text();
+    console.error("Bosta pickup locations fetch failed:", errText);
+    return { pickupAddress: null, status: 502, error: "Failed to fetch merchant pickup location from Bosta." };
+  }
+
+  const pickupData = await pickupRes.json();
+  let pickupAddress: Record<string, any> | null = null;
+  if (pickupData.success && pickupData.data && pickupData.data.list && pickupData.data.list.length > 0) {
+    const defaultLoc = pickupData.data.list.find((l: any) => l.isDefault) || pickupData.data.list[0];
+    if (defaultLoc && defaultLoc.address) {
+      pickupAddress = {
+        city: defaultLoc.address.city.name,
+        zoneId: defaultLoc.address.zone?._id,
+        districtId: defaultLoc.address.district?._id,
+        firstLine: defaultLoc.address.firstLine,
+        secondLine: defaultLoc.address.secondLine,
+        buildingNumber: defaultLoc.address.buildingNumber,
+        floor: defaultLoc.address.floor,
+        apartment: defaultLoc.address.apartment,
+        contactPerson: {
+          name: "INV",
+          phone: defaultLoc.contactPerson?.phone || "+201204819621"
+        }
+      };
+    }
+  }
+
+  if (!pickupAddress) {
+    return {
+      pickupAddress: null,
+      status: 412,
+      error: "No active pickup locations found in your Bosta merchant account. Please add one in Bosta Dashboard first."
+    };
+  }
+
+  cachedPickupAddress = pickupAddress;
+  cachedPickupExpiry = now + PICKUP_CACHE_TTL_MS;
+  return { pickupAddress };
+}
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") {
@@ -43,7 +120,12 @@ Deno.serve(async (req) => {
       { global: { headers: { Authorization: authHeader } } }
     );
 
-    const { data: { user }, error: userErr } = await supabaseClient.auth.getUser();
+    // Parse body and verify user auth in parallel
+    const [{ data: { user }, error: userErr }, body] = await Promise.all([
+      supabaseClient.auth.getUser(),
+      req.json()
+    ]);
+
     if (userErr || !user) {
       return new Response(JSON.stringify({ error: "Unauthorized access." }), {
         status: 401,
@@ -52,10 +134,19 @@ Deno.serve(async (req) => {
     }
 
     // 2. Read Request Parameters
-    const { orderId, bostaMetadata, depositAmount, creatorName, depositReceiverId } = await req.json();
+    const { orderId, bostaMetadata, depositAmount, creatorName, depositReceiverId } = body;
     if (!orderId || !bostaMetadata) {
       return new Response(JSON.stringify({ error: "Missing required parameters: orderId or bostaMetadata." }), {
         status: 400,
+        headers: { "Content-Type": "application/json", ...corsHeaders }
+      });
+    }
+
+    // Get Bosta API Key from environment
+    const bostaApiKey = Deno.env.get('BOSTA_API_KEY');
+    if (!bostaApiKey) {
+      return new Response(JSON.stringify({ error: "Bosta API Key is not set in Supabase environment secrets." }), {
+        status: 500,
         headers: { "Content-Type": "application/json", ...corsHeaders }
       });
     }
@@ -66,12 +157,16 @@ Deno.serve(async (req) => {
       Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!
     );
 
-    // Fetch order details
-    const { data: order, error: orderErr } = await supabaseAdmin
-      .from('orders')
-      .select('*')
-      .eq('id', orderId)
-      .single();
+    // Fetch order details, order items, and cached/live Bosta pickup location in parallel
+    const [
+      { data: order, error: orderErr },
+      { data: orderItems, error: itemsErr },
+      pickupResult
+    ] = await Promise.all([
+      supabaseAdmin.from('orders').select('*').eq('id', orderId).single(),
+      supabaseAdmin.from('order_items').select('*').eq('order_id', orderId),
+      getBostaPickupAddress(bostaApiKey)
+    ]);
 
     if (orderErr || !order) {
       return new Response(JSON.stringify({ error: `Order ${orderId} not found.` }), {
@@ -112,12 +207,6 @@ Deno.serve(async (req) => {
       });
     }
 
-    // Fetch order items
-    const { data: orderItems, error: itemsErr } = await supabaseAdmin
-      .from('order_items')
-      .select('*')
-      .eq('order_id', orderId);
-
     if (itemsErr || !orderItems || orderItems.length === 0) {
       return new Response(JSON.stringify({ error: "Order contains no line items to ship." }), {
         status: 400,
@@ -125,58 +214,13 @@ Deno.serve(async (req) => {
       });
     }
 
-    // Get Bosta API Key from environment
-    const bostaApiKey = Deno.env.get('BOSTA_API_KEY');
-    if (!bostaApiKey) {
-      return new Response(JSON.stringify({ error: "Bosta API Key is not set in Supabase environment secrets." }), {
-        status: 500,
+    if (!pickupResult.pickupAddress) {
+      return new Response(JSON.stringify({ error: pickupResult.error || "Failed to fetch merchant pickup location from Bosta." }), {
+        status: pickupResult.status || 502,
         headers: { "Content-Type": "application/json", ...corsHeaders }
       });
     }
-
-    // 3. Fetch default pickup location from Bosta
-    console.log("Fetching pickup locations from Bosta...");
-    const pickupRes = await fetch('https://api.bosta.co/api/v2/pickup-locations', {
-      headers: { 'Authorization': bostaApiKey }
-    });
-    
-    if (!pickupRes.ok) {
-      const errText = await pickupRes.text();
-      console.error("Bosta pickup locations fetch failed:", errText);
-      return new Response(JSON.stringify({ error: "Failed to fetch merchant pickup location from Bosta." }), {
-        status: 502,
-        headers: { "Content-Type": "application/json", ...corsHeaders }
-      });
-    }
-
-    const pickupData = await pickupRes.json();
-    let pickupAddress = null;
-    if (pickupData.success && pickupData.data && pickupData.data.list && pickupData.data.list.length > 0) {
-      const defaultLoc = pickupData.data.list.find((l: any) => l.isDefault) || pickupData.data.list[0];
-      if (defaultLoc && defaultLoc.address) {
-        pickupAddress = {
-          city: defaultLoc.address.city.name,
-          zoneId: defaultLoc.address.zone?._id,
-          districtId: defaultLoc.address.district?._id,
-          firstLine: defaultLoc.address.firstLine,
-          secondLine: defaultLoc.address.secondLine,
-          buildingNumber: defaultLoc.address.buildingNumber,
-          floor: defaultLoc.address.floor,
-          apartment: defaultLoc.address.apartment,
-          contactPerson: {
-            name: "INV",
-            phone: defaultLoc.contactPerson?.phone || "+201204819621"
-          }
-        };
-      }
-    }
-
-    if (!pickupAddress) {
-      return new Response(JSON.stringify({ error: "No active pickup locations found in your Bosta merchant account. Please add one in Bosta Dashboard first." }), {
-        status: 412,
-        headers: { "Content-Type": "application/json", ...corsHeaders }
-      });
-    }
+    const pickupAddress = pickupResult.pickupAddress;
 
     // 4. Format Receiver Info
     const fullName = (order.client || "").trim();
@@ -199,17 +243,18 @@ Deno.serve(async (req) => {
       detailAddress = order.address || "";
     }
 
-    // Fallback phone from customer table if needed
-    if (!phone && order.customer_id) {
-      const { data: customer } = await supabaseAdmin
-        .from('customers')
-        .select('phone, email')
-        .eq('id', order.customer_id)
-        .single();
-      if (customer) {
-        phone = customer.phone || "";
-        customerEmail = customer.email || "";
-      }
+    // Fetch customer fallback (if needed) and product variants in parallel
+    const skus = orderItems.map((item: any) => item.variant_sku);
+    const [customerResult, { data: variantsData }] = await Promise.all([
+      (!phone && order.customer_id)
+        ? supabaseAdmin.from('customers').select('phone, email').eq('id', order.customer_id).single()
+        : Promise.resolve({ data: null }),
+      supabaseAdmin.from('product_variants').select('sku, name, product_id, retail_price').in('sku', skus)
+    ]);
+
+    if (customerResult?.data) {
+      phone = customerResult.data.phone || "";
+      customerEmail = customerResult.data.email || "";
     }
 
     const normalizedPhone = normalizePhone(phone);
@@ -222,29 +267,30 @@ Deno.serve(async (req) => {
       });
     }
 
-    // 5. Fetch product names for all item SKUs
-    const skus = orderItems.map(item => item.variant_sku);
-    const { data: variantsData } = await supabaseAdmin
-      .from('product_variants')
-      .select('sku, name, product_id, retail_price')
-      .in('sku', skus);
+    // 5. Only query products table if any order item lacks denormalized product_name
+    const needsProductLookup = orderItems.some((item: any) => !item.product_name);
+    let productsData: any[] = [];
+    if (needsProductLookup && variantsData && variantsData.length > 0) {
+      const productIds = Array.from(new Set(variantsData.map((v: any) => v.product_id).filter(Boolean)));
+      if (productIds.length > 0) {
+        const { data } = await supabaseAdmin
+          .from('products')
+          .select('id, name')
+          .in('id', productIds);
+        productsData = data || [];
+      }
+    }
 
-    const productIds = (variantsData || []).map(v => v.product_id);
-    const { data: productsData } = await supabaseAdmin
-      .from('products')
-      .select('id, name')
-      .in('id', productIds);
-
-    const totalQty = orderItems.reduce((sum, item) => sum + (item.quantity || 0), 0);
-    const itemsDescription = orderItems.map(item => {
+    const totalQty = orderItems.reduce((sum: number, item: any) => sum + (item.quantity || 0), 0);
+    const itemsDescription = orderItems.map((item: any) => {
       // 1. Try denormalized names stored in order_items first
       let prodName = item.product_name;
       let optName = item.variant_name || '';
 
       // 2. Fallback to product/variant lookup from database if empty
       if (!prodName) {
-        const variant = (variantsData || []).find(v => v.sku === item.variant_sku);
-        const product = variant ? (productsData || []).find(p => p.id === variant.product_id) : null;
+        const variant = (variantsData || []).find((v: any) => v.sku === item.variant_sku);
+        const product = variant ? productsData.find((p: any) => p.id === variant.product_id) : null;
         prodName = product ? product.name : "منتج"; // Fallback to "منتج" instead of variant_sku
         optName = variant ? variant.name : '';
       }
@@ -256,12 +302,11 @@ Deno.serve(async (req) => {
     }).join(", ");
     
     const orderTotal = parseFloat(order.total_value) || 0;
-    const shippingFee = parseFloat(order.shipping_fee) || 0;
     const codAmount = Math.max(0, orderTotal - (parseFloat(depositAmount) || 0));
     
     // Goods Info Amount should be the original products subtotal (before order discounts) using original retail prices
-    const grossProductsTotal = orderItems.reduce((sum, item) => {
-      const variant = (variantsData || []).find(v => v.sku === item.variant_sku);
+    const grossProductsTotal = orderItems.reduce((sum: number, item: any) => {
+      const variant = (variantsData || []).find((v: any) => v.sku === item.variant_sku);
       const originalPrice = variant ? (parseFloat(variant.retail_price) || 0) : (parseFloat(item.price) || 0);
       return sum + (originalPrice * (parseInt(item.quantity) || 0));
     }, 0);
@@ -309,8 +354,8 @@ Deno.serve(async (req) => {
 
     console.log("Sending payload to Bosta API:", JSON.stringify(bostaPayload, null, 2));
 
-    // 6. Send single direct request to Bosta (prevents duplicate deliveries)
-    const bostaRes = await fetch('https://api.bosta.co/api/v2/deliveries?apiVersion=1', {
+    // 6. Send request to Bosta with retry capability
+    const bostaRes = await fetchWithRetry('https://api.bosta.co/api/v2/deliveries?apiVersion=1', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -379,7 +424,7 @@ Deno.serve(async (req) => {
       headers: { "Content-Type": "application/json", ...corsHeaders }
     });
 
-  } catch (err) {
+  } catch (err: any) {
     console.error("Unhandled error in create-bosta-delivery:", err);
     return new Response(JSON.stringify({ error: err.message || "Internal server error." }), {
       status: 500,
